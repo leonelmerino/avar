@@ -70,6 +70,14 @@ extension HTTPServer {
 }
 
 class HTTPServer: ObservableObject {
+    /// Largest diagram accepted over HTTP, in elements (nodes plus edges). Overridable with the
+    /// launch argument `-AVARMaxElements <n>`. The default comes from the visionOS simulator and
+    /// must be confirmed on Apple Vision Pro.
+    static var maxElementsPerDiagram: Int {
+        let v = UserDefaults.standard.integer(forKey: "AVARMaxElements")
+        return v > 0 ? v : 7_000
+    }
+
     @Published var isRunning = false
     @Published var serverURL = ""
     @Published var lastReceivedJSON = ""
@@ -420,25 +428,37 @@ class HTTPServer: ObservableObject {
         let bodyLines = lines[(emptyLineIndex + 1)...]
         let rawBody = bodyLines.joined(separator: "\r\n")
         
-        // Clean the JSON body by removing formatting whitespace and fixing various quote escaping
-        var cleanedBody = rawBody
-            .replacingOccurrences(of: "\n", with: "")
-            .replacingOccurrences(of: "\r", with: "")
-            .replacingOccurrences(of: "\t", with: "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        
-        // Handle different forms of escaped quotes
-        cleanedBody = cleanedBody
-            .replacingOccurrences(of: "\\\"", with: "\"")  // Standard escaped quotes
-            .replacingOccurrences(of: "\u{005C}\u{0022}", with: "\"")  // Unicode escaped quotes
-        
-        // If the entire JSON is wrapped in quotes, remove them
-        if cleanedBody.hasPrefix("\"") && cleanedBody.hasSuffix("\"") && cleanedBody.count > 1 {
-            cleanedBody = String(cleanedBody.dropFirst().dropLast())
-            // After unwrapping, clean escaped quotes again
-            cleanedBody = cleanedBody.replacingOccurrences(of: "\\\"", with: "\"")
+        // A body that is already a valid diagram is used exactly as sent. The cleanup below
+        // rewrites escaped quotes and line breaks, which corrupts valid JSON whose texts contain
+        // them (TRL 4 validation, case A4-17), so it is kept only as a fallback for clients that
+        // send a double-encoded body.
+        let trimmedRawBody = rawBody.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rawBodyDecodes = (try? JSONDecoder().decode(ScriptOutput.self, from: Data(trimmedRawBody.utf8))) != nil
+
+        var cleanedBody: String
+        if rawBodyDecodes {
+            cleanedBody = trimmedRawBody
+        } else {
+            // Clean the JSON body by removing formatting whitespace and fixing various quote escaping
+            cleanedBody = rawBody
+                .replacingOccurrences(of: "\n", with: "")
+                .replacingOccurrences(of: "\r", with: "")
+                .replacingOccurrences(of: "\t", with: "")
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+
+            // Handle different forms of escaped quotes
+            cleanedBody = cleanedBody
+                .replacingOccurrences(of: "\\\"", with: "\"")  // Standard escaped quotes
+                .replacingOccurrences(of: "\u{005C}\u{0022}", with: "\"")  // Unicode escaped quotes
+
+            // If the entire JSON is wrapped in quotes, remove them
+            if cleanedBody.hasPrefix("\"") && cleanedBody.hasSuffix("\"") && cleanedBody.count > 1 {
+                cleanedBody = String(cleanedBody.dropFirst().dropLast())
+                // After unwrapping, clean escaped quotes again
+                cleanedBody = cleanedBody.replacingOccurrences(of: "\\\"", with: "\"")
+            }
         }
-        
+
         let bodyChangedByCleanup = cleanedBody != rawBody
         var extraCleanupApplied = false
         log("📥 Raw body length: \(rawBody.count)")
@@ -472,6 +492,17 @@ class HTTPServer: ObservableObject {
         do {
             let scriptOutput = try JSONDecoder().decode(ScriptOutput.self, from: jsonData)
             let rawJSON = cleanedBody
+
+            // RealityKit aborts the whole app ("scene is too complex: ModelComponent limit
+            // exceeded") when a scene holds too many models: 7,000 elements worked and 8,000 did not
+            // in the visionOS simulator (TRL 4 validation, A2). Refuse such diagrams instead.
+            let maxElements = HTTPServer.maxElementsPerDiagram
+            if scriptOutput.elements.count > maxElements {
+                log("🚫 Diagram has \(scriptOutput.elements.count) elements; limit is \(maxElements)")
+                sendResponse(connection: connection, statusCode: 413,
+                             body: "Diagram too large: \(scriptOutput.elements.count) elements, limit \(maxElements)")
+                return
+            }
 
             if ValidationLog.shared.isEnabled {
                 let reqId = validationReqIds[ObjectIdentifier(connection)] ?? "unknown"

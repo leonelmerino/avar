@@ -82,7 +82,7 @@ struct ContentView: View {
             // Authoritative, one-shot pose pushes (e.g. the correction issued when the session
             // origin resolves). Deliberately NOT throttled — there is no follow-up update to
             // cover for a dropped one.
-            viewModel.onAuthoritativeTransform = { position, orientation, scale in
+            viewModel.onAuthoritativeTransform = { [collaborativeSession, filename] position, orientation, scale in
                 guard let session = collaborativeSession else { return }
                 session.updateDiagramTransform(
                     filename: filename,
@@ -93,7 +93,7 @@ struct ContentView: View {
             }
 
             // Send per-element edits to peers when a node drag ends
-            viewModel.onElementMoved = { elementId, localPos, dataPosition in
+            viewModel.onElementMoved = { [collaborativeSession, filename] elementId, localPos, dataPosition in
                 guard let session = collaborativeSession else { return }
                 session.updateElementPosition(
                     filename: filename,
@@ -105,7 +105,7 @@ struct ContentView: View {
 
             // RealityView and the data task can start in either order. Share only once the
             // scene builder has produced the actual pose in this device's current frame.
-            viewModel.onSceneReady = { position, orientation, scale in
+            viewModel.onSceneReady = { [collaborativeSession, filename] position, orientation, scale in
                 guard let session = collaborativeSession,
                       !DiagramDataLoader.isReceived(filename) else { return }
                 session.cacheLocalDiagramTransform(filename: filename, position: position,
