@@ -35,6 +35,8 @@ class ElementViewModel: ObservableObject {
     private var filename: String?
     private var normalizationContext: NormalizationContext?
     private var entityMap: [String: Entity] = [:]
+    /// HTTP request that produced this diagram, for the TRL 4 validation log (nil otherwise).
+    private var validationReqId: String?
     private var lineEntities: [Entity] = []
     /// Holds the current RealityViewContent so we can update connections on the fly
     #if os(visionOS)
@@ -316,12 +318,22 @@ class ElementViewModel: ObservableObject {
 
     func loadData(from filename: String) async {
         debugLog("ElementViewModel.loadData called for: \(filename)")
+        ValidationLog.shared.event("scene.load_start", ["filename": filename])
         self.filename = filename  // Store filename for position tracking
         rebuildPending = true
         debugLog("rebuildPending set to true, sceneContent is: \(self.sceneContent == nil ? "nil" : "set")")
         do {
             debugLog("About to call DiagramDataLoader for: \(filename)")
             let output = try DiagramDataLoader.loadScriptOutput(from: filename)
+            if ValidationLog.shared.isEnabled {
+                validationReqId = ValidationLog.shared.take(diagramId: output.id, filename: filename)
+                ValidationLog.shared.event("scene.decoded", [
+                    "req_id": validationReqId ?? NSNull(),
+                    "filename": filename,
+                    "diagram_id": output.id.map { $0 as Any } ?? NSNull(),
+                    "elements": output.elements.count,
+                ])
+            }
             self.isPeerOriginated = DiagramDataLoader.isReceived(filename)
             self.elements = output.elements
             self.isGraph2D = output.is2D
@@ -332,6 +344,7 @@ class ElementViewModel: ObservableObject {
             debugLog("rebuildSceneIfNeeded completed")
         } catch let error as DiagramLoadingError {
             let message = error.errorDescription ?? "Failed to load diagram"
+            ValidationLog.shared.event("scene.load_error", ["filename": filename, "detail": message])
             logger.error("\(message, privacy: .public)")
             self.loadErrorMessage = message
         } catch {
@@ -414,6 +427,16 @@ class ElementViewModel: ObservableObject {
         createAndPositionElements(container: buildResult.container, normalizationContext: normalizationContext)
         updateConnections()
         addOriginMarker()
+
+        if ValidationLog.shared.isEnabled {
+            ValidationLog.shared.event("scene.built", [
+                "req_id": validationReqId ?? NSNull(),
+                "filename": filename ?? NSNull(),
+                "elements": elements.count,
+                "node_entities": entityMap.count,
+                "line_entities": lineEntities.count,
+            ])
+        }
 
         if initialPose != nil { pendingSharedTransform = nil }
         if let transform = getSharedTransform() {

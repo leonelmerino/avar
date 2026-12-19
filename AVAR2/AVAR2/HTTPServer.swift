@@ -85,6 +85,10 @@ class HTTPServer: ObservableObject {
 
     var onJSONReceived: ((ScriptOutput, String) -> Void)?
 
+    // Validation log: request id per open connection (touched only on `queue`).
+    private var validationReqIds: [ObjectIdentifier: String] = [:]
+    private var validationReqCounter = 0
+
     init() {
         self.authConfig = HTTPAuthConfig.default
         self.authToken = authConfig.token
@@ -224,6 +228,7 @@ class HTTPServer: ObservableObject {
             let maxRequestSize = 5 * 1024 * 1024
             if buffer.count > maxRequestSize {
                 self.log("⚠️ Request exceeded maximum allowed size (\(maxRequestSize) bytes)")
+                ValidationLog.shared.event("http.rejected_too_large", ["bytes_received": buffer.count])
                 self.sendResponse(connection: connection, statusCode: 400, body: "Request too large")
                 return
             }
@@ -250,6 +255,17 @@ class HTTPServer: ObservableObject {
                     return
                 }
 
+                if ValidationLog.shared.isEnabled {
+                    let reqId = self.validationReqId(from: headerString)
+                    self.validationReqIds[ObjectIdentifier(connection)] = reqId
+                    ValidationLog.shared.event("http.body_complete", [
+                        "req_id": reqId,
+                        "request_line": headerString.components(separatedBy: "\r\n").first ?? "",
+                        "content_length": contentLength,
+                        "bytes_total": totalNeeded,
+                    ])
+                }
+
                 let requestData = buffer.prefix(totalNeeded)
                 let requestString = String(decoding: requestData, as: UTF8.self)
                 self.log("📥 Received request: \(requestString.prefix(200))...")
@@ -263,6 +279,17 @@ class HTTPServer: ObservableObject {
                 }
             }
         }
+    }
+
+    /// `X-AVAR-Req-Id` header if the client sent one, else a server-generated id.
+    private func validationReqId(from headers: String) -> String {
+        for line in headers.components(separatedBy: "\r\n") where line.lowercased().hasPrefix("x-avar-req-id:") {
+            let value = line.split(separator: ":", maxSplits: 1).last?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !value.isEmpty { return value }
+        }
+        validationReqCounter += 1
+        return "srv-\(validationReqCounter)"
     }
 
     private func parseContentLength(from headers: String) -> Int {
@@ -412,6 +439,8 @@ class HTTPServer: ObservableObject {
             cleanedBody = cleanedBody.replacingOccurrences(of: "\\\"", with: "\"")
         }
         
+        let bodyChangedByCleanup = cleanedBody != rawBody
+        var extraCleanupApplied = false
         log("📥 Raw body length: \(rawBody.count)")
         log("🧹 Cleaned JSON: \(cleanedBody.prefix(200))...")
         
@@ -432,6 +461,7 @@ class HTTPServer: ObservableObject {
             
             log("🔧 Extra cleaned JSON: \(extraCleanedBody.prefix(200))...")
             cleanedBody = extraCleanedBody
+            extraCleanupApplied = true
         }
         
         guard let jsonData = cleanedBody.data(using: .utf8) else {
@@ -442,6 +472,19 @@ class HTTPServer: ObservableObject {
         do {
             let scriptOutput = try JSONDecoder().decode(ScriptOutput.self, from: jsonData)
             let rawJSON = cleanedBody
+
+            if ValidationLog.shared.isEnabled {
+                let reqId = validationReqIds[ObjectIdentifier(connection)] ?? "unknown"
+                ValidationLog.shared.event("http.decoded", [
+                    "req_id": reqId,
+                    "diagram_id": scriptOutput.id.map { $0 as Any } ?? NSNull(),
+                    "elements": scriptOutput.elements.count,
+                    "is2D": scriptOutput.is2D,
+                    "body_changed_by_cleanup": bodyChangedByCleanup,
+                    "extra_cleanup_applied": extraCleanupApplied,
+                ])
+                ValidationLog.shared.expect(diagramId: scriptOutput.id, reqId: reqId)
+            }
 
             log("🔔 About to invoke onJSONReceived callback")
             log("🔔 Callback is: \(self.onJSONReceived == nil ? "NIL" : "SET")")
@@ -475,15 +518,37 @@ class HTTPServer: ObservableObject {
                 log("🤷 Unknown decoding error")
             }
             
+            ValidationLog.shared.event("http.decode_error", [
+                "req_id": validationReqIds[ObjectIdentifier(connection)] ?? "unknown",
+                "kind": "decoding",
+                "detail": String(describing: decodingError),
+                "body_changed_by_cleanup": bodyChangedByCleanup,
+                "extra_cleanup_applied": extraCleanupApplied,
+            ])
             sendResponse(connection: connection, statusCode: 400, body: "Invalid JSON format: \(errorMessage)")
         } catch {
             log("❌ JSON parsing error: \(error.localizedDescription)")
+            ValidationLog.shared.event("http.decode_error", [
+                "req_id": validationReqIds[ObjectIdentifier(connection)] ?? "unknown",
+                "kind": "other",
+                "detail": error.localizedDescription,
+                "body_changed_by_cleanup": bodyChangedByCleanup,
+                "extra_cleanup_applied": extraCleanupApplied,
+            ])
             sendResponse(connection: connection, statusCode: 400, body: "Invalid JSON format: \(error.localizedDescription)")
         }
     }
     
     private func sendResponse(connection: NWConnection, statusCode: Int, body: String, contentType: String = "text/plain") {
         let statusText = HTTPServer.statusText(for: statusCode)
+        if ValidationLog.shared.isEnabled {
+            let reqId = validationReqIds.removeValue(forKey: ObjectIdentifier(connection))
+            ValidationLog.shared.event("http.responded", [
+                "req_id": reqId ?? NSNull(),
+                "status": statusCode,
+                "body": String(body.prefix(200)),
+            ])
+        }
         let response = """
         HTTP/1.1 \(statusCode) \(statusText)\r
         Content-Type: \(contentType)\r

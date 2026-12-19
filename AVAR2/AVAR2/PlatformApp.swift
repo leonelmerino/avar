@@ -329,6 +329,15 @@ struct VisionOSMainView: View {
                 }
             }
             print("🔧 HTTP server callback setup complete!")
+
+            // TRL 4 validation: `-AVARValidationLog YES` writes the timing log;
+            // `-AVARAutostartHTTP YES` starts the server without a tap, after the callback above
+            // is in place so the first POST is not missed. Both are off by default.
+            ValidationLog.shared.start()
+            if UserDefaults.standard.bool(forKey: "AVARAutostartHTTP") && !httpServer.isRunning {
+                httpServer.start()
+                ValidationLog.shared.event("http.autostart", ["port": Int(Constants.httpServerPort)])
+            }
         }
         .task {
             print("🔧 VisionOSMainView.task called!")
