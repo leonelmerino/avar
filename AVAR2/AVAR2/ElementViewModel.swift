@@ -35,6 +35,12 @@ class ElementViewModel: ObservableObject {
     private var filename: String?
     private var normalizationContext: NormalizationContext?
     private var entityMap: [String: Entity] = [:]
+    /// Large diagrams draw plain shapes as one instanced batch per shape and color (see
+    /// `createAndPositionElements`). `entityMap` then holds an off-scene placeholder per element, so
+    /// edges and remote moves keep working; `instanceSlots` says which instance draws it.
+    private var instanceSlots: [String: (batch: Int, index: Int, scale: SIMD3<Float>)] = [:]
+    private var nodeBatches: [LowLevelInstanceData] = []
+    private var renderedNodeEntities = 0
     /// HTTP request that produced this diagram, for the TRL 4 validation log (nil otherwise).
     private var validationReqId: String?
     private var lineEntities: [Entity] = []
@@ -434,6 +440,8 @@ class ElementViewModel: ObservableObject {
                 "filename": filename ?? NSNull(),
                 "elements": elements.count,
                 "node_entities": entityMap.count,
+                "rendered_node_entities": renderedNodeEntities,
+                "node_batches": nodeBatches.count,
                 "line_entities": lineEntities.count,
             ])
         }
@@ -500,7 +508,20 @@ class ElementViewModel: ObservableObject {
     private func createAndPositionElements(container: Entity, normalizationContext: NormalizationContext) {
         entityMap.removeAll()
         lineEntities.removeAll()
+        instanceSlots.removeAll()
+        nodeBatches.removeAll()
+        renderedNodeEntities = 0
         let hoverEffectComponent = HoverEffectComponent()
+        // Past 500 elements, createEntity already skips per-element collision (no hover, tap or
+        // drag per element), so drawing plain shapes as instances loses no interaction. On Vision
+        // Pro one entity per element held the frame rate at 45 fps from 2,000 elements.
+        // `-AVARInstanceNodes NO` turns it off, to measure both renderers with one build.
+        let instanceNodes = self.elements.count > 500
+            && (UserDefaults.standard.object(forKey: "AVARInstanceNodes") == nil
+                || UserDefaults.standard.bool(forKey: "AVARInstanceNodes"))
+        var pending: [String: (shape: String, material: SimpleMaterial,
+                               items: [(key: String, position: SIMD3<Float>, scale: SIMD3<Float>)])] = [:]
+        var pendingOrder: [String] = []
 
         debugLog("🔄 Creating and positioning \(self.elements.count) elements")
         var validElements = 0
@@ -523,18 +544,58 @@ class ElementViewModel: ObservableObject {
                 continue
             }
 
+            if instanceNodes, let shape = instanceShape(for: element) {
+                let (mesh, material) = element.meshAndMaterial(normalization: normalizationContext)
+                let localPos = containerPosition(of: element, coords: coords, normalizationContext: normalizationContext)
+                let key = element.id ?? "element_\(UUID().uuidString.prefix(8))"
+                let placeholder = Entity()
+                placeholder.name = "element_\(key)"
+                placeholder.position = localPos
+                entityMap[key] = placeholder
+                let rgba = (element.color ?? element.shape?.color)?.map { String($0) }.joined(separator: "_") ?? "default"
+                let groupKey = "\(shape)|\(rgba)"
+                if pending[groupKey] == nil {
+                    pending[groupKey] = (shape, material, [])
+                    pendingOrder.append(groupKey)
+                }
+                pending[groupKey]!.items.append((key, localPos, mesh.bounds.extents))
+                validElements += 1
+                continue
+            }
+
             let entity = createEntity(for: element)
             let localPos = containerPosition(of: element, coords: coords, normalizationContext: normalizationContext)
 
             debugLog("📍 Element \(element.id ?? "unknown") positioned at \(localPos)")
 
             entity.position = localPos
-            entity.components.set(hoverEffectComponent)
+            // Hover only works on entities with collision, which createEntity skips past 500 elements.
+            // Without collision the effect never fires, yet thousands of them still load the system
+            // renderer: on Vision Pro, 5,500+ elements restarted the headset.
+            if self.elements.count <= 500 {
+                entity.components.set(hoverEffectComponent)
+            }
             container.addChild(entity)
             let elementIdKey = element.id ?? "element_\(UUID().uuidString.prefix(8))"
             entityMap[elementIdKey] = entity
             debugLog("🗝️ Stored entity with key: '\(elementIdKey)' for element ID: \(element.id ?? "nil")")
             validElements += 1
+            renderedNodeEntities += 1
+        }
+
+        for groupKey in pendingOrder {
+            guard let group = pending[groupKey] else { continue }
+            do {
+                let batch = try makeNodeBatch(shape: group.shape, material: group.material, items: group.items)
+                container.addChild(batch.entity)
+                for (index, item) in group.items.enumerated() {
+                    instanceSlots[item.key] = (nodeBatches.count, index, item.scale)
+                }
+                nodeBatches.append(batch.instances)
+                renderedNodeEntities += 1
+            } catch {
+                logger.error("❌ Instanced batch \(groupKey) failed: \(error.localizedDescription)")
+            }
         }
 
         logger.info("✅ Successfully created \(validElements) out of \(self.elements.count) elements")
@@ -592,6 +653,11 @@ class ElementViewModel: ObservableObject {
         }
         guard let entity = entityMap[elementId] else { return }
         entity.position = target
+        if let slot = instanceSlots[elementId], slot.batch < nodeBatches.count {
+            nodeBatches[slot.batch].withMutableTransforms { transforms in
+                transforms[slot.index] = Transform(scale: slot.scale, translation: target).matrix
+            }
+        }
         updateConnections()
     }
 
@@ -655,6 +721,55 @@ class ElementViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Unit meshes for instanced nodes. Each instance is scaled by its own mesh's extents, which
+    /// is exact because the shape builders generate these primitives centered on the origin.
+    private static let unitNodeMeshes: [String: MeshResource] = [
+        "box": .generateBox(size: 1),
+        "sphere": .generateSphere(radius: 0.5),
+        "cylinder": .generateCylinder(height: 1, radius: 0.5),
+        "cone": .generateCone(height: 1, radius: 0.5),
+    ]
+
+    /// The instanced shape for `element`, or nil when it needs its own entity: RS/RT shapes,
+    /// circles and ellipses (rotated), borders, labels and unknown shapes keep the original path.
+    private func instanceShape(for element: ElementDTO) -> String? {
+        let elementType = element.type.lowercased()
+        if elementType.hasPrefix("rs") || elementType.hasPrefix("rt") { return nil }
+        let shapeDesc = (element.shape?.shapeDescription ?? "").lowercased()
+        let desc = shapeDesc.isEmpty ? elementType : shapeDesc
+        if desc.hasPrefix("rt") || desc.contains("circle") || desc.contains("ellipse") || desc.contains("label") { return nil }
+        if element.borderColor != nil { return nil }
+        if let t = element.shape?.text, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           t.lowercased() != "nil" { return nil }
+        // Same order as ElementDTO.create3DMesh.
+        if desc.contains("cube") || desc.contains("box") { return "box" }
+        if desc.contains("sphere") { return "sphere" }
+        if desc.contains("cylinder") { return "cylinder" }
+        if desc.contains("cone") { return "cone" }
+        return nil
+    }
+
+    private func makeNodeBatch(shape: String, material: SimpleMaterial,
+                               items: [(key: String, position: SIMD3<Float>, scale: SIMD3<Float>)]) throws
+        -> (entity: Entity, instances: LowLevelInstanceData) {
+        guard let mesh = Self.unitNodeMeshes[shape] else { throw CocoaError(.featureUnsupported) }
+        let instances = try LowLevelInstanceData(instanceCount: items.count)
+        var minimum = SIMD3<Float>(repeating: .infinity)
+        var maximum = SIMD3<Float>(repeating: -.infinity)
+        instances.withMutableTransforms { transforms in
+            for (index, item) in items.enumerated() {
+                transforms[index] = Transform(scale: item.scale, translation: item.position).matrix
+                minimum = simd_min(minimum, item.position - item.scale / 2)
+                maximum = simd_max(maximum, item.position + item.scale / 2)
+            }
+        }
+        let entity = ModelEntity(mesh: mesh, materials: [material])
+        entity.name = "node_batch_\(shape)"
+        entity.components.set(try MeshInstancesComponent(mesh: mesh, instances: instances,
+                                                         bounds: BoundingBox(min: minimum, max: maximum)))
+        return (entity, instances)
     }
 
     private func makeEdgeBatch(_ edges: [StraightEdge], color: UIColor) throws -> Entity {
