@@ -70,12 +70,20 @@ extension HTTPServer {
 }
 
 class HTTPServer: ObservableObject {
-    /// Largest diagram accepted over HTTP, in elements (nodes plus edges). Overridable with the
-    /// launch argument `-AVARMaxElements <n>`. The default comes from the visionOS simulator and
-    /// must be confirmed on Apple Vision Pro.
+    /// Largest diagram accepted over HTTP, in elements (nodes plus edges). Measured on Apple Vision
+    /// Pro (TRL 4 validation, 19-12-2026): with instanced batches, 10,000 elements held 90 fps.
+    /// Overridable with the launch argument `-AVARMaxElements <n>`, which also lifts the next cap.
     static var maxElementsPerDiagram: Int {
         let v = UserDefaults.standard.integer(forKey: "AVARMaxElements")
-        return v > 0 ? v : 7_000
+        return v > 0 ? v : 10_000
+    }
+
+    /// Largest number of elements that get an entity of their own (see
+    /// `ElementViewModel.individualEntityCount`). On Vision Pro, 6,000 such entities ran and 7,000
+    /// restarted the headset.
+    static var maxIndividualEntities: Int {
+        let v = UserDefaults.standard.integer(forKey: "AVARMaxElements")
+        return v > 0 ? v : 6_000
     }
 
     @Published var isRunning = false
@@ -493,9 +501,8 @@ class HTTPServer: ObservableObject {
             let scriptOutput = try JSONDecoder().decode(ScriptOutput.self, from: jsonData)
             let rawJSON = cleanedBody
 
-            // RealityKit aborts the whole app ("scene is too complex: ModelComponent limit
-            // exceeded") when a scene holds too many models: 7,000 elements worked and 8,000 did not
-            // in the visionOS simulator (TRL 4 validation, A2). Refuse such diagrams instead.
+            // Too many models abort the app in the simulator ("scene is too complex") and restart
+            // Apple Vision Pro (TRL 4 validation). Refuse such diagrams instead.
             let maxElements = HTTPServer.maxElementsPerDiagram
             if scriptOutput.elements.count > maxElements {
                 log("🚫 Diagram has \(scriptOutput.elements.count) elements; limit is \(maxElements)")
@@ -503,6 +510,16 @@ class HTTPServer: ObservableObject {
                              body: "Diagram too large: \(scriptOutput.elements.count) elements, limit \(maxElements)")
                 return
             }
+            #if os(visionOS)
+            let individual = ElementViewModel.individualEntityCount(scriptOutput.elements)
+            let maxIndividual = HTTPServer.maxIndividualEntities
+            if individual > maxIndividual {
+                log("🚫 Diagram needs \(individual) individual entities; limit is \(maxIndividual)")
+                sendResponse(connection: connection, statusCode: 413,
+                             body: "Diagram too complex: \(individual) elements need their own entity, limit \(maxIndividual)")
+                return
+            }
+            #endif
 
             if ValidationLog.shared.isEnabled {
                 let reqId = validationReqIds[ObjectIdentifier(connection)] ?? "unknown"

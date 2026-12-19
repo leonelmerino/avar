@@ -516,9 +516,7 @@ class ElementViewModel: ObservableObject {
         // drag per element), so drawing plain shapes as instances loses no interaction. On Vision
         // Pro one entity per element held the frame rate at 45 fps from 2,000 elements.
         // `-AVARInstanceNodes NO` turns it off, to measure both renderers with one build.
-        let instanceNodes = self.elements.count > 500
-            && (UserDefaults.standard.object(forKey: "AVARInstanceNodes") == nil
-                || UserDefaults.standard.bool(forKey: "AVARInstanceNodes"))
+        let instanceNodes = self.elements.count > 500 && Self.instancingEnabled
         var pending: [String: (shape: String, material: SimpleMaterial,
                                items: [(key: String, position: SIMD3<Float>, scale: SIMD3<Float>)])] = [:]
         var pendingOrder: [String] = []
@@ -544,7 +542,7 @@ class ElementViewModel: ObservableObject {
                 continue
             }
 
-            if instanceNodes, let shape = instanceShape(for: element) {
+            if instanceNodes, let shape = Self.instanceShape(for: element) {
                 let (mesh, material) = element.meshAndMaterial(normalization: normalizationContext)
                 let localPos = containerPosition(of: element, coords: coords, normalizationContext: normalizationContext)
                 let key = element.id ?? "element_\(UUID().uuidString.prefix(8))"
@@ -734,7 +732,21 @@ class ElementViewModel: ObservableObject {
 
     /// The instanced shape for `element`, or nil when it needs its own entity: RS/RT shapes,
     /// circles and ellipses (rotated), borders, labels and unknown shapes keep the original path.
-    private func instanceShape(for element: ElementDTO) -> String? {
+    /// Whether large diagrams are drawn as instanced batches (`-AVARInstanceNodes NO` turns it off).
+    nonisolated static var instancingEnabled: Bool {
+        UserDefaults.standard.object(forKey: "AVARInstanceNodes") == nil
+            || UserDefaults.standard.bool(forKey: "AVARInstanceNodes")
+    }
+
+    /// How many elements of a diagram get an entity of their own: all of them up to 500 elements,
+    /// then those `instanceShape` cannot batch (edges counted conservatively). The HTTP server caps
+    /// this, because one entity per element is what restarted the headset.
+    nonisolated static func individualEntityCount(_ elements: [ElementDTO]) -> Int {
+        guard instancingEnabled, elements.count > 500 else { return elements.count }
+        return elements.filter { instanceShape(for: $0) == nil }.count
+    }
+
+    nonisolated static func instanceShape(for element: ElementDTO) -> String? {
         let elementType = element.type.lowercased()
         if elementType.hasPrefix("rs") || elementType.hasPrefix("rt") { return nil }
         let shapeDesc = (element.shape?.shapeDescription ?? "").lowercased()
