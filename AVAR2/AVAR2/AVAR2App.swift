@@ -445,7 +445,8 @@ final class FPSMonitor: ObservableObject {
     private var frameCount: Int = 0
 
     init() {
-        displayLink = CADisplayLink(target: self, selector: #selector(tick))
+        // CADisplayLink retains its target; a weak proxy lets this monitor (and the link) go away.
+        displayLink = CADisplayLink(target: WeakDisplayLinkTarget(self), selector: #selector(WeakDisplayLinkTarget.tick(_:)))
         displayLink?.add(to: .main, forMode: .common)
     }
 
@@ -453,8 +454,7 @@ final class FPSMonitor: ObservableObject {
         displayLink?.invalidate()
     }
 
-    @objc private func tick() {
-        guard let link = displayLink else { return }
+    fileprivate func tick(_ link: CADisplayLink) {
         if lastTimestamp == 0 {
             lastTimestamp = link.timestamp
             frameCount = 0
@@ -470,13 +470,21 @@ final class FPSMonitor: ObservableObject {
     }
 }
 
-/// Isolated FPS display view to prevent picker reloads
+private final class WeakDisplayLinkTarget: NSObject {
+    private weak var monitor: FPSMonitor?
+    init(_ monitor: FPSMonitor) { self.monitor = monitor }
+    @objc func tick(_ link: CADisplayLink) { monitor?.tick(link) }
+}
+
+/// Measured main-thread frame rate, refreshed once per second. It is the app's own frame
+/// cadence; RealityKit renders in the system compositor, so it is not a render-rate measure.
+/// Isolated in its own view so each update redraws only this label.
 struct FPSDisplayView: View {
     @StateObject private var fpsMonitor = FPSMonitor()
-    
+
     var body: some View {
-        Text("\(fpsMonitor.fps) FPS")
-            .font(.title)
+        Text(fpsMonitor.fps > 0 ? "\(fpsMonitor.fps) FPS" : "– FPS")
+            .monospacedDigit()
     }
 }
 #endif

@@ -119,6 +119,8 @@ struct VisionOSMainView: View {
     let files: [String]
     @State private var selectedFile: String
     @State private var hasEnteredImmersive: Bool = false
+    /// The open request in flight, shared by every caller of `ensureImmersiveSpaceActive()`.
+    @State private var immersiveOpenTask: Task<Bool, Never>?
     /// Track if app has launched to start immersive space automatically
     @State private var hasLaunched: Bool = false
 
@@ -181,17 +183,9 @@ struct VisionOSMainView: View {
                                 Task { @MainActor in
                                     if inputMode == .json && !isJSONValid { return }
 
-                                    if !hasEnteredImmersive {
-                                        let result = await openImmersiveSpace(id: "MainImmersive")
-                                        switch result {
-                                        case .opened:
-                                            hasEnteredImmersive = true
-                                        case .userCancelled, .error:
-                                            print("❌ Failed to open immersive space for diagram")
-                                            return
-                                        @unknown default:
-                                            return
-                                        }
+                                    guard await ensureImmersiveSpaceActive() else {
+                                        print("❌ Failed to open immersive space for diagram")
+                                        return
                                     }
 
                                     let newFile = (inputMode == .file) ? selectedFile : "input_json_\(UUID().uuidString)"
@@ -238,7 +232,7 @@ struct VisionOSMainView: View {
 
             bottomBar
 
-            Text("60 FPS")
+            FPSDisplayView()
                 .font(.title3)
                 .foregroundStyle(.secondary)
                 .padding(.bottom, 8)
@@ -261,6 +255,7 @@ struct VisionOSMainView: View {
                 Task { @MainActor in
                     guard await self.ensureImmersiveSpaceActive() else {
                         print("🚫 Unable to present immersive space for HTTP diagram")
+                        self.logDroppedHTTPDiagram(scriptOutput)
                         return
                     }
 
@@ -359,6 +354,7 @@ struct VisionOSMainView: View {
                 Task { @MainActor in
                     guard await ensureImmersiveSpaceActive() else {
                         print("🚫 Unable to present immersive space for HTTP diagram")
+                        logDroppedHTTPDiagram(scriptOutput)
                         return
                     }
 
@@ -1015,19 +1011,36 @@ private extension VisionOSMainView {
     @MainActor
     func ensureImmersiveSpaceActive() async -> Bool {
         if hasEnteredImmersive { return true }
-        let result = await openImmersiveSpace(id: "MainImmersive")
-        switch result {
-        case .opened:
-            hasEnteredImmersive = true
-            return true
-        case .userCancelled, .error:
-            print("❌ Failed to open immersive space")
-            hasEnteredImmersive = false
-            return false
-        @unknown default:
-            hasEnteredImmersive = false
-            return false
+        // Join an open already in flight: a second `openImmersiveSpace` while the launch-time
+        // open is still running fails, and the first HTTP diagram after launch was dropped.
+        if let pending = immersiveOpenTask { return await pending.value }
+        let task = Task { @MainActor () -> Bool in
+            switch await openImmersiveSpace(id: "MainImmersive") {
+            case .opened:
+                return true
+            case .userCancelled, .error:
+                print("❌ Failed to open immersive space")
+                return false
+            @unknown default:
+                return false
+            }
         }
+        immersiveOpenTask = task
+        let opened = await task.value
+        hasEnteredImmersive = opened
+        immersiveOpenTask = nil
+        return opened
+    }
+
+    /// The server already answered 200 for this diagram; record that it never reached the scene.
+    private func logDroppedHTTPDiagram(_ scriptOutput: ScriptOutput) {
+        guard ValidationLog.shared.isEnabled else { return }
+        ValidationLog.shared.event("http.diagram_dropped", [
+            "req_id": ValidationLog.shared.take(diagramId: scriptOutput.id, filename: "http_diagram") ?? NSNull(),
+            "diagram_id": scriptOutput.id.map { $0 as Any } ?? NSNull(),
+            "elements": scriptOutput.elements.count,
+            "reason": "immersive_space_unavailable",
+        ])
     }
 
     func copyJSONToClipboard(_ json: String) {
